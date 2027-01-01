@@ -6,6 +6,8 @@ import random
 import shutil
 import subprocess
 import textwrap
+import threading
+import time
 from pathlib import Path
 import edge_tts
 import requests
@@ -176,6 +178,30 @@ def resolve_voice(
     return candidates[0]
 
 
+def _run_coro_sync(coro):
+    """Run an async coroutine safely even if a loop is already active in the thread."""
+    try:
+        asyncio.get_running_loop()
+    except RuntimeError:
+        return asyncio.run(coro)
+
+    result: dict[str, object] = {}
+    error: dict[str, BaseException] = {}
+
+    def _worker() -> None:
+        try:
+            result["value"] = asyncio.run(coro)
+        except BaseException as exc:  # noqa: BLE001
+            error["exc"] = exc
+
+    thread = threading.Thread(target=_worker, daemon=True)
+    thread.start()
+    thread.join()
+    if "exc" in error:
+        raise error["exc"]
+    return result.get("value")
+
+
 async def _tts_save(
     text: str,
     voice: str,
@@ -185,6 +211,49 @@ async def _tts_save(
 ) -> None:
     communicate = edge_tts.Communicate(text, voice, rate=rate, pitch=pitch)
     await communicate.save(str(out_path))
+
+
+def _tts_save_with_retry(
+    text: str,
+    voice: str,
+    out_path: Path,
+    rate: str = "+0%",
+    pitch: str = "+0Hz",
+    retries: int = 4,
+    base_delay: float = 1.5,
+    max_delay: float = 12.0,
+) -> Path:
+    if not text or not text.strip():
+        raise ValueError("Cannot synthesize empty TTS text.")
+
+    out_path.parent.mkdir(parents=True, exist_ok=True)
+    tmp_path = out_path.with_name(f"{out_path.stem}.part{out_path.suffix}")
+    last_err: BaseException | None = None
+
+    for attempt in range(1, retries + 1):
+        try:
+            tmp_path.unlink(missing_ok=True)
+            _run_coro_sync(_tts_save(text, voice, tmp_path, rate=rate, pitch=pitch))
+
+            if not tmp_path.exists() or tmp_path.stat().st_size == 0:
+                raise RuntimeError(f"Edge TTS returned an empty audio file for voice '{voice}'.")
+
+            os.replace(tmp_path, out_path)
+            return out_path
+        except Exception as exc:  # noqa: BLE001
+            last_err = exc
+            tmp_path.unlink(missing_ok=True)
+            if attempt >= retries:
+                break
+            delay = min(max_delay, base_delay * (2 ** (attempt - 1))) + random.uniform(0.0, 0.5)
+            print(
+                f"[TTS retry {attempt}/{retries}] {voice} ({rate}, {pitch}) "
+                f"failed: {type(exc).__name__}: {exc} -> sleeping {delay:.1f}s"
+            )
+            time.sleep(delay)
+
+    assert last_err is not None
+    raise last_err
 
 
 def synthesize_voice(
@@ -223,10 +292,11 @@ def synthesize_voice(
 
     raw_path = out_path.with_suffix(".raw.mp3")
     try:
-        asyncio.run(_tts_save(text, active_voice, raw_path, rate=tts_rate, pitch=pitch))
+        _tts_save_with_retry(text, active_voice, raw_path, rate=tts_rate, pitch=pitch)
     except Exception:
         if tts_rate != "+0%" or pitch != "+0Hz":
-            asyncio.run(_tts_save(text, active_voice, raw_path, rate="+0%", pitch="+0Hz"))
+            print(f"[TTS fallback] Retrying {active_voice} with neutral prosody (+0%, +0Hz).")
+            _tts_save_with_retry(text, active_voice, raw_path, rate="+0%", pitch="+0Hz")
         else:
             raise
 
@@ -246,7 +316,7 @@ def synthesize_voice(
         )
         raw_path.unlink(missing_ok=True)
     else:
-        shutil.move(str(raw_path), str(out_path))
+        os.replace(raw_path, out_path)
 
     return out_path
 
