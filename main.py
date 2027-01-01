@@ -3,9 +3,10 @@ import inspect
 import json
 import math
 import re
+import shutil
 import sys
 import time
-from datetime import datetime
+from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any
 
@@ -50,12 +51,30 @@ def _pick_voice_interactive(lang: str) -> str:
     return choice or opts[0]["key"]
 
 
+def _preflight_checks(args: argparse.Namespace) -> None:
+    for binary in ("ffmpeg", "ffprobe"):
+        if shutil.which(binary) is None:
+            raise RuntimeError(f"Required binary not found on PATH: {binary}")
+
+    if not (0.5 <= args.speed <= 3.0):
+        raise ValueError(f"--speed must be between 0.5 and 3.0, got {args.speed}")
+
+    if not (-60.0 <= args.bgm_db <= 12.0):
+        raise ValueError(f"--bgm-db must be between -60.0 and 12.0, got {args.bgm_db}")
+
+    if not (-24.0 <= args.voice_db <= 24.0):
+        raise ValueError(f"--voice-db must be between -24.0 and 24.0, got {args.voice_db}")
+
+
 def _is_transient_gemini_error(exc: Exception) -> bool:
     msg = str(exc).upper()
     status = getattr(exc, "status_code", None) or getattr(exc, "code", None)
     if status in (429, 500, 502, 503, 504):
         return True
-    return any(token in msg for token in ("503", "429", "UNAVAILABLE", "RESOURCE_EXHAUSTED", "OVERLOADED"))
+    return any(
+        token in msg
+        for token in ("503", "429", "UNAVAILABLE", "RESOURCE_EXHAUSTED", "OVERLOADED")
+    )
 
 
 def _generate_plan_with_retry(
@@ -86,6 +105,84 @@ def _generate_plan_with_retry(
     raise RuntimeError("Unreachable retry loop exit")
 
 
+def _build_sidecar_metadata(
+    args: argparse.Namespace,
+    slug: str,
+    merged_path: Path,
+    plan: dict[str, Any],
+) -> dict[str, Any]:
+    scenes = plan.get("scenes", [])
+    chapters: list[dict[str, Any]] = []
+    scene_summaries: list[dict[str, Any]] = []
+
+    for idx, scene in enumerate(scenes):
+        narration = str(scene.get("narration", "")).strip()
+        caption = str(scene.get("caption", narration)).strip()
+        query = str(scene.get("search_query", args.topic)).strip()
+        scene_lang = str(scene.get("lang", args.lang)).strip()
+        title = caption or narration or f"Scene {idx + 1}"
+        chapters.append({"index": idx + 1, "title": title[:80]})
+        scene_summaries.append(
+            {
+                "index": idx + 1,
+                "lang": scene_lang,
+                "search_query": query,
+                "caption": caption,
+                "narration": narration,
+            }
+        )
+
+    words = [w for w in re.findall(r"[A-Za-z0-9]+", args.topic) if len(w) > 2]
+    hashtags = ["#shorts" if args.mode == "short" else "#video"]
+    for word in words[:5]:
+        tag = f"#{word.lower()}"
+        if tag not in hashtags:
+            hashtags.append(tag)
+
+    description_parts = [str(plan.get("description", "")).strip() or f"{args.topic} ({args.mode})."]
+    if chapters:
+        chapter_lines = "\n".join(f"{c['index']}. {c['title']}" for c in chapters)
+        description_parts.append(f"Highlights:\n{chapter_lines}")
+
+    return {
+        "schema_version": "2.2",
+        "generated_at": datetime.now(timezone.utc).isoformat(),
+        "topic": args.topic,
+        "slug": slug,
+        "mode": args.mode,
+        "lang": args.lang,
+        "output_video": str(merged_path.resolve()),
+        "title": str(plan.get("title", "")).strip() or args.topic,
+        "description": "\n\n".join(description_parts),
+        "hashtags": hashtags,
+        "chapters": chapters,
+        "scenes": scene_summaries,
+        "audio_config": {
+            "voice": args.voice,
+            "voice_mode": args.voice_mode,
+            "speed": args.speed,
+            "speed_scope": args.speed_scope,
+            "voice_db": args.voice_db,
+            "normalize": not args.no_normalize,
+            "bgm": args.bgm or None,
+            "bgm_db": args.bgm_db if args.bgm else None,
+            "duck": not args.no_duck,
+        },
+    }
+
+
+def _write_sidecar_metadata(
+    args: argparse.Namespace,
+    slug: str,
+    merged_path: Path,
+    plan: dict[str, Any],
+) -> Path:
+    meta_path = merged_path.with_suffix(".json")
+    payload = _build_sidecar_metadata(args, slug, merged_path, plan)
+    meta_path.write_text(json.dumps(payload, indent=2, ensure_ascii=False), encoding="utf-8")
+    return meta_path
+
+
 def _build_job_namespace(base: argparse.Namespace, job: dict[str, Any]) -> argparse.Namespace:
     topic = str(job.get("topic", "")).strip()
     if not topic:
@@ -106,6 +203,9 @@ def _build_job_namespace(base: argparse.Namespace, job: dict[str, Any]) -> argpa
         bgm=job.get("bgm", base.bgm),
         bgm_db=float(job.get("bgm_db", base.bgm_db)),
         no_duck=bool(job.get("no_duck", base.no_duck)),
+        skip_existing=bool(job.get("skip_existing", base.skip_existing)),
+        force=bool(job.get("force", base.force)),
+        no_metadata=bool(job.get("no_metadata", base.no_metadata)),
         batch=None,
         stop_on_error=base.stop_on_error,
     )
@@ -134,17 +234,31 @@ def _load_batch_jobs(batch_path: Path, defaults: argparse.Namespace) -> list[arg
     raise ValueError(f"Unsupported batch file format: {batch_path.suffix} (use .json or .txt)")
 
 
-def _run_single_job(args: argparse.Namespace) -> Path:
+def _run_single_job(args: argparse.Namespace) -> dict[str, Any]:
+    _preflight_checks(args)
+
+    slug = _slugify(args.topic)
+    out_dir = Path("output")
+    out_dir.mkdir(parents=True, exist_ok=True)
+    merged_path = out_dir / f"{slug}_{args.mode}.mp4"
+    meta_path = merged_path.with_suffix(".json")
+
+    if args.skip_existing and not args.force and merged_path.exists() and merged_path.stat().st_size > 0:
+        resolved = merged_path.resolve()
+        print(f"Skipped (exists): {resolved}")
+        return {
+            "status": "skipped",
+            "output_path": str(resolved),
+            "metadata_path": str(meta_path.resolve()) if meta_path.exists() else None,
+        }
+
     speed = clamp_speed(args.speed)
     selected_voice = _pick_voice_interactive(args.lang) if args.pick_voice else args.voice
 
     plan = _generate_plan_with_retry(topic=args.topic, mode=args.mode, lang=args.lang)
 
-    slug = _slugify(args.topic)
-    work_dir = Path("output") / "work" / slug
+    work_dir = out_dir / "work" / slug
     work_dir.mkdir(parents=True, exist_ok=True)
-    out_dir = Path("output")
-    out_dir.mkdir(parents=True, exist_ok=True)
 
     orientation = "portrait" if args.mode == "short" else "landscape"
     scene_files: list[Path] = []
@@ -195,7 +309,6 @@ def _run_single_job(args: argparse.Namespace) -> Path:
         )
         scene_files.append(rendered_path)
 
-    merged_path = out_dir / f"{slug}_{args.mode}.mp4"
     concat_scenes(scene_files, merged_path)
 
     current_final = merged_path
@@ -229,9 +342,18 @@ def _run_single_job(args: argparse.Namespace) -> Path:
                 if mixed_path.exists():
                     mixed_path.unlink(missing_ok=True)
 
+    written_meta: Path | None = None
+    if not args.no_metadata:
+        written_meta = _write_sidecar_metadata(args, slug, merged_path, plan)
+        print(f"Metadata: {written_meta.resolve()}")
+
     resolved = merged_path.resolve()
     print(f"Done: {resolved}")
-    return resolved
+    return {
+        "status": "ok",
+        "output_path": str(resolved),
+        "metadata_path": str(written_meta.resolve()) if written_meta else None,
+    }
 
 
 def _run_batch(batch_path: Path, defaults: argparse.Namespace) -> int:
@@ -240,12 +362,19 @@ def _run_batch(batch_path: Path, defaults: argparse.Namespace) -> int:
     out_dir.mkdir(parents=True, exist_ok=True)
 
     results: list[dict[str, Any]] = []
+    succeeded = 0
+    skipped = 0
     failures = 0
 
     for idx, job_args in enumerate(jobs, start=1):
         print(f"\n=== Batch [{idx}/{len(jobs)}]: {job_args.topic} ({job_args.mode}, {job_args.lang}) ===")
         try:
-            output_file = _run_single_job(job_args)
+            job_result = _run_single_job(job_args)
+            status = job_result["status"]
+            if status == "skipped":
+                skipped += 1
+            else:
+                succeeded += 1
             results.append(
                 {
                     "index": idx,
@@ -253,8 +382,9 @@ def _run_batch(batch_path: Path, defaults: argparse.Namespace) -> int:
                     "mode": job_args.mode,
                     "lang": job_args.lang,
                     "voice": job_args.voice,
-                    "status": "ok",
-                    "output_path": str(output_file),
+                    "status": status,
+                    "output_path": job_result["output_path"],
+                    "metadata_path": job_result["metadata_path"],
                     "error": None,
                 }
             )
@@ -270,6 +400,7 @@ def _run_batch(batch_path: Path, defaults: argparse.Namespace) -> int:
                     "voice": job_args.voice,
                     "status": "error",
                     "output_path": None,
+                    "metadata_path": None,
                     "error": str(exc),
                 }
             )
@@ -281,7 +412,8 @@ def _run_batch(batch_path: Path, defaults: argparse.Namespace) -> int:
     report = {
         "batch_file": str(batch_path.resolve()),
         "total": len(jobs),
-        "succeeded": len(jobs) - failures,
+        "succeeded": succeeded,
+        "skipped": skipped,
         "failed": failures,
         "results": results,
     }
@@ -311,12 +443,27 @@ def main() -> int:
     parser.add_argument("--bgm-db", type=float, default=-20.0, help="Background music volume in dB")
     parser.add_argument("--no-duck", action="store_true", help="Disable sidechain ducking under voice")
 
-    # Batch controls
+    # Batch & resume controls
     parser.add_argument("--batch", default=None, help="Path to .json or .txt batch file")
     parser.add_argument(
         "--stop-on-error",
         action="store_true",
         help="Stop batch execution after the first failed job",
+    )
+    parser.add_argument(
+        "--skip-existing",
+        action="store_true",
+        help="Skip rendering when output MP4 already exists and is non-empty",
+    )
+    parser.add_argument(
+        "--force",
+        action="store_true",
+        help="Re-render even if --skip-existing is set",
+    )
+    parser.add_argument(
+        "--no-metadata",
+        action="store_true",
+        help="Skip writing sidecar <slug>_<mode>.json metadata",
     )
 
     args = parser.parse_args()
@@ -335,7 +482,11 @@ def main() -> int:
     if not args.topic:
         args.topic = "Test topic"
 
-    _run_single_job(args)
+    try:
+        _run_single_job(args)
+    except Exception as exc:
+        print(f"[error] {exc}", file=sys.stderr)
+        return 1
     return 0
 
 
