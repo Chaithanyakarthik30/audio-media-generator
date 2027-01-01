@@ -397,16 +397,33 @@ def _get_fontfile(text: str, lang: str | None = None) -> str | None:
 
 
 def _find_local_asset(query: str) -> Path | None:
-    assets_dir = Path("assets")
-    if not assets_dir.exists():
-        return None
-    words = {w.lower() for w in query.split() if len(w) > 2}
-    for clip in assets_dir.glob("*.mp4"):
-        stem = clip.stem.lower()
-        if any(w in stem for w in words):
-            return clip
-    clips = list(assets_dir.glob("*.mp4"))
-    return clips[0] if clips else None
+    search_dirs = [Path("assets/broll"), Path("assets")]
+    words = {w.lower().strip(".,!?\"'") for w in query.split() if len(w.strip(".,!?\"'")) > 2}
+    extensions = ("*.mp4", "*.mov", "*.webm", "*.mkv")
+
+    for directory in search_dirs:
+        if not directory.exists():
+            continue
+        clips: list[Path] = []
+        for ext in extensions:
+            clips.extend(directory.rglob(ext))
+        valid_clips = [c for c in clips if c.is_file() and c.stat().st_size > 0]
+        if not valid_clips:
+            continue
+
+        if words:
+            scored = []
+            for clip in valid_clips:
+                stem = clip.stem.lower()
+                score = sum(1 for w in words if w in stem)
+                if score > 0:
+                    scored.append((score, clip))
+            if scored:
+                scored.sort(key=lambda item: (-item[0], item[1].name))
+                return scored[0][1]
+
+        return random.choice(valid_clips)
+    return None
 
 
 def _generate_fallback_clip(out_path: Path, width: int, height: int, duration: int = 6) -> Path:
@@ -433,39 +450,92 @@ def _generate_fallback_clip(out_path: Path, width: int, height: int, duration: i
     return out_path
 
 
-def fetch_pexels_clip(query: str, out_path: Path, orientation: str = "portrait") -> Path:
-    out_path.parent.mkdir(parents=True, exist_ok=True)
-    width, height = (1080, 1920) if orientation == "portrait" else (1920, 1080)
-    api_key = os.getenv("PEXELS_API_KEY", "").strip()
+def _pick_pexels_video_file(video_files: list[dict], orientation: str) -> dict | None:
+    mp4_files = [
+        f for f in video_files
+        if f.get("link") and "mp4" in (f.get("file_type") or "mp4").lower()
+    ]
+    candidates = mp4_files or [f for f in video_files if f.get("link")]
+    if not candidates:
+        return None
 
+    if orientation == "portrait":
+        oriented = [f for f in candidates if (f.get("height") or 0) > (f.get("width") or 0)]
+    else:
+        oriented = [f for f in candidates if (f.get("width") or 0) >= (f.get("height") or 0)]
+
+    pool = oriented or candidates
+    hd = [f for f in pool if (f.get("width") or 0) >= 720 or (f.get("height") or 0) >= 1280]
+    ranked = hd or pool
+    return max(ranked, key=lambda f: (f.get("width") or 0) * (f.get("height") or 0))
+
+
+def _build_pexels_queries(query: str, orientation: str) -> list[str]:
+    cleaned = " ".join(query.split()).strip()
+    queries: list[str] = []
+    if cleaned:
+        queries.append(cleaned)
+        words = [w for w in cleaned.split() if len(w) > 1]
+        if len(words) > 2:
+            short_query = " ".join(words[:2])
+            if short_query not in queries:
+                queries.append(short_query)
+
+    fallback_query = "vertical lifestyle" if orientation == "portrait" else "cinematic background"
+    if fallback_query not in queries:
+        queries.append(fallback_query)
+    return queries
+
+
+def fetch_pexels_clip(
+    query: str,
+    out_path: Path,
+    orientation: str = "portrait",
+    width: int | None = None,
+    height: int | None = None,
+) -> Path:
+    out_path = Path(out_path)
+    out_path.parent.mkdir(parents=True, exist_ok=True)
+    default_w, default_h = (1080, 1920) if orientation == "portrait" else (1920, 1080)
+    target_w = width or default_w
+    target_h = height or default_h
+
+    api_key = os.getenv("PEXELS_API_KEY", "").strip()
     if api_key and not api_key.startswith("your_"):
-        try:
-            resp = requests.get(
-                "https://api.pexels.com/videos/search",
-                headers={"Authorization": api_key},
-                params={"query": query, "orientation": orientation, "per_page": 5},
-                timeout=30,
-            )
-            if resp.status_code != 401:
+        headers = {"Authorization": api_key}
+        for q in _build_pexels_queries(query, orientation):
+            try:
+                resp = requests.get(
+                    "https://api.pexels.com/videos/search",
+                    headers=headers,
+                    params={"query": q, "orientation": orientation, "per_page": 5},
+                    timeout=30,
+                )
+                if resp.status_code == 401:
+                    break
                 resp.raise_for_status()
+
                 videos = resp.json().get("videos", [])
-                if videos:
-                    files = videos[0].get("video_files", [])
-                    if files:
-                        chosen = next((f for f in files if f.get("width", 0) >= 720), files[0])
-                        video_bytes = requests.get(chosen["link"], timeout=60)
-                        video_bytes.raise_for_status()
-                        out_path.write_bytes(video_bytes.content)
+                for video in videos:
+                    chosen = _pick_pexels_video_file(video.get("video_files", []), orientation)
+                    if not chosen:
+                        continue
+                    dl = requests.get(chosen["link"], timeout=60)
+                    dl.raise_for_status()
+                    if dl.content:
+                        tmp_path = out_path.with_name(f"{out_path.stem}.part{out_path.suffix}")
+                        tmp_path.write_bytes(dl.content)
+                        os.replace(tmp_path, out_path)
                         return out_path
-        except requests.RequestException:
-            pass
+            except requests.RequestException:
+                continue
 
     local_clip = _find_local_asset(query)
     if local_clip is not None:
         shutil.copy2(local_clip, out_path)
         return out_path
 
-    return _generate_fallback_clip(out_path, width=width, height=height)
+    return _generate_fallback_clip(out_path, width=target_w, height=target_h)
 
 
 def _write_caption_files(lines: list[str], out_path: Path) -> list[Path]:
