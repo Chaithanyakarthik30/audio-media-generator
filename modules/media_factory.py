@@ -12,6 +12,7 @@ from pathlib import Path
 import edge_tts
 import requests
 
+from modules.ass_captions import build_ass_captions
 from modules.audio_fx import (
     apply_audio_speed_and_polish,
     build_atempo_chain,
@@ -82,6 +83,39 @@ def get_ffmpeg_exe() -> str:
     if found:
         return found
     raise RuntimeError("FFmpeg not found. Set FFMPEG_BIN in .env or add ffmpeg to PATH.")
+
+
+def get_ffprobe_exe() -> str | None:
+    ffmpeg_exe = Path(get_ffmpeg_exe())
+    candidate = ffmpeg_exe.with_name("ffprobe.exe")
+    if candidate.exists():
+        return str(candidate)
+    return shutil.which("ffprobe")
+
+
+def _probe_audio_duration(audio_path: Path, default: float = 8.0) -> float:
+    ffprobe = get_ffprobe_exe()
+    if not ffprobe or not audio_path.exists():
+        return default
+    try:
+        proc = subprocess.run(
+            [
+                ffprobe,
+                "-v", "error",
+                "-show_entries", "format=duration",
+                "-of", "default=noprint_wrappers=1:nokey=1",
+                str(audio_path),
+            ],
+            capture_output=True,
+            text=True,
+            timeout=15,
+        )
+        val = float((proc.stdout or "").strip())
+        if val > 0.5:
+            return val
+    except Exception:  # noqa: BLE001
+        pass
+    return default
 
 
 def _load_voice_pools() -> dict[str, list[str]]:
@@ -179,7 +213,6 @@ def resolve_voice(
 
 
 def _run_coro_sync(coro):
-    """Run an async coroutine safely even if a loop is already active in the thread."""
     try:
         asyncio.get_running_loop()
     except RuntimeError:
@@ -283,7 +316,6 @@ def synthesize_voice(
     post_speed = 1.0
     clamped_speed = clamp_speed(speed)
     if speed_scope == "voice" and not math.isclose(clamped_speed, 1.0, rel_tol=1e-3):
-        # Use native prosody up to 1.5x, then apply FFmpeg atempo for 1.5x-3.0x.
         if clamped_speed <= 1.5:
             tts_rate = speed_to_edge_rate(clamped_speed)
         else:
@@ -326,6 +358,15 @@ def _escape_filter_path(path_str: str) -> str:
     if len(normalized) >= 2 and normalized[1] == ":":
         normalized = normalized[0] + "\\:" + normalized[2:]
     return normalized.replace("'", "\\'")
+
+
+def _build_ass_filter(ass_path: Path, width: int, height: int) -> str:
+    escaped_ass = _escape_filter_path(str(ass_path.resolve()))
+    fonts_dir = Path("C:/Windows/Fonts")
+    if fonts_dir.exists():
+        escaped_fonts = _escape_filter_path(str(fonts_dir.resolve()))
+        return f"ass='{escaped_ass}':fontsdir='{escaped_fonts}'"
+    return f"ass='{escaped_ass}'"
 
 
 def _get_fontfile(text: str, lang: str | None = None) -> str | None:
@@ -446,7 +487,8 @@ def _build_render_cmd(
     height: int,
     mode: str,
     clean_caption: str,
-    include_captions: bool,
+    caption_mode: str = "ass",
+    ass_file: Path | None = None,
     lang: str | None = None,
 ) -> tuple[list[str], list[Path]]:
     filters = [
@@ -456,7 +498,9 @@ def _build_render_cmd(
     ]
     caption_files: list[Path] = []
 
-    if include_captions and clean_caption:
+    if clean_caption and caption_mode == "ass" and ass_file and ass_file.exists():
+        filters.append(_build_ass_filter(ass_file, width=width, height=height))
+    elif clean_caption and caption_mode == "drawtext":
         fontfile = _get_fontfile(clean_caption, lang=lang)
         if fontfile:
             escaped_font = _escape_filter_path(fontfile)
@@ -519,26 +563,23 @@ def render_scene(
     ffmpeg_exe = get_ffmpeg_exe()
     width, height = (1080, 1920) if mode == "short" else (1920, 1080)
     clean_caption = " ".join(caption.split()).strip()
+    resolved_lang = detect_language(clean_caption, hint=lang)
 
-    cmd, caption_files = _build_render_cmd(
-        ffmpeg_exe=ffmpeg_exe,
-        clip_path=clip_path,
-        audio_path=audio_path,
-        out_path=out_path,
-        width=width,
-        height=height,
-        mode=mode,
-        clean_caption=clean_caption,
-        include_captions=bool(clean_caption),
-        lang=lang,
-    )
+    ass_file: Path | None = None
+    if clean_caption:
+        duration = _probe_audio_duration(audio_path, default=8.0)
+        ass_file = out_path.parent / f"{out_path.stem}_{resolved_lang}.ass"
+        build_ass_captions(
+            script_text=clean_caption,
+            duration_seconds=duration,
+            output_ass=ass_file,
+            lang=resolved_lang,
+            max_words=4 if mode == "short" else 6,
+        )
 
+    caption_files: list[Path] = []
     try:
-        subprocess.run(cmd, check=True)
-    except subprocess.CalledProcessError:
-        if not clean_caption:
-            raise
-        fallback_cmd, _ = _build_render_cmd(
+        cmd, caption_files = _build_render_cmd(
             ffmpeg_exe=ffmpeg_exe,
             clip_path=clip_path,
             audio_path=audio_path,
@@ -547,13 +588,53 @@ def render_scene(
             height=height,
             mode=mode,
             clean_caption=clean_caption,
-            include_captions=False,
-            lang=lang,
+            caption_mode="ass" if ass_file else "none",
+            ass_file=ass_file,
+            lang=resolved_lang,
         )
-        subprocess.run(fallback_cmd, check=True)
+        subprocess.run(cmd, check=True)
+    except subprocess.CalledProcessError:
+        if not clean_caption:
+            raise
+        for txt_path in caption_files:
+            txt_path.unlink(missing_ok=True)
+        fallback_cmd, caption_files = _build_render_cmd(
+            ffmpeg_exe=ffmpeg_exe,
+            clip_path=clip_path,
+            audio_path=audio_path,
+            out_path=out_path,
+            width=width,
+            height=height,
+            mode=mode,
+            clean_caption=clean_caption,
+            caption_mode="drawtext",
+            ass_file=None,
+            lang=resolved_lang,
+        )
+        try:
+            subprocess.run(fallback_cmd, check=True)
+        except subprocess.CalledProcessError:
+            for txt_path in caption_files:
+                txt_path.unlink(missing_ok=True)
+            plain_cmd, _ = _build_render_cmd(
+                ffmpeg_exe=ffmpeg_exe,
+                clip_path=clip_path,
+                audio_path=audio_path,
+                out_path=out_path,
+                width=width,
+                height=height,
+                mode=mode,
+                clean_caption=clean_caption,
+                caption_mode="none",
+                ass_file=None,
+                lang=resolved_lang,
+            )
+            subprocess.run(plain_cmd, check=True)
     finally:
         for txt_path in caption_files:
             txt_path.unlink(missing_ok=True)
+        if ass_file is not None:
+            ass_file.unlink(missing_ok=True)
 
     return out_path
 
