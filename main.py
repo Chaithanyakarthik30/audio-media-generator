@@ -1,8 +1,14 @@
 import argparse
 import inspect
+import json
 import math
 import re
+import sys
+import time
+from datetime import datetime
 from pathlib import Path
+from typing import Any
+
 from dotenv import load_dotenv
 
 from modules.audio_fx import clamp_speed
@@ -44,41 +50,95 @@ def _pick_voice_interactive(lang: str) -> str:
     return choice or opts[0]["key"]
 
 
-def main() -> None:
-    load_dotenv()
+def _is_transient_gemini_error(exc: Exception) -> bool:
+    msg = str(exc).upper()
+    status = getattr(exc, "status_code", None) or getattr(exc, "code", None)
+    if status in (429, 500, 502, 503, 504):
+        return True
+    return any(token in msg for token in ("503", "429", "UNAVAILABLE", "RESOURCE_EXHAUSTED", "OVERLOADED"))
 
-    parser = argparse.ArgumentParser(description="Multi-language Reels/Shorts & video generator")
-    parser.add_argument("topic", nargs="?", default="Test topic", help="Video topic")
-    parser.add_argument("--mode", choices=["short", "long"], default="short")
-    parser.add_argument("--lang", default="en", help="Language code: en, te, hi, ta, kn")
-    parser.add_argument("--voice", default="auto", help="Voice key (e.g. te3) or Edge voice name")
-    parser.add_argument("--voice-mode", choices=["fixed", "rotate", "random"], default="fixed")
-    parser.add_argument("--list-voices", action="store_true", help="Print available voices and exit")
-    parser.add_argument("--pick-voice", action="store_true", help="Interactively pick a voice")
 
-    # Full audio / speed / mix controls
-    parser.add_argument("--speed", type=float, default=1.0, help="Speed multiplier (0.5 to 3.0)")
-    parser.add_argument("--speed-scope", choices=["video", "voice"], default="video")
-    parser.add_argument("--voice-db", type=float, default=0.0, help="Narration gain in dB")
-    parser.add_argument("--no-normalize", action="store_true", help="Disable loudnorm")
-    parser.add_argument("--bgm", default="", help="Optional background music file path")
-    parser.add_argument("--bgm-db", type=float, default=-20.0, help="Background music volume in dB")
-    parser.add_argument("--no-duck", action="store_true", help="Disable sidechain ducking under voice")
+def _generate_plan_with_retry(
+    topic: str,
+    mode: str,
+    lang: str,
+    max_attempts: int = 4,
+    base_delay: float = 2.0,
+) -> dict[str, Any]:
+    sig = inspect.signature(generate_video_plan)
+    supports_lang = "lang" in sig.parameters
 
-    args = parser.parse_args()
+    for attempt in range(1, max_attempts + 1):
+        try:
+            if supports_lang:
+                return generate_video_plan(topic, mode=mode, lang=lang)
+            return generate_video_plan(topic, mode=mode)
+        except Exception as exc:
+            if attempt >= max_attempts or not _is_transient_gemini_error(exc):
+                raise
+            sleep_for = base_delay * (2 ** (attempt - 1))
+            print(
+                f"[warn] Gemini transient error ({exc}); retrying in {sleep_for:.1f}s "
+                f"(attempt {attempt}/{max_attempts})"
+            )
+            time.sleep(sleep_for)
 
-    if args.list_voices:
-        _list_voices(args.lang)
-        return
+    raise RuntimeError("Unreachable retry loop exit")
 
+
+def _build_job_namespace(base: argparse.Namespace, job: dict[str, Any]) -> argparse.Namespace:
+    topic = str(job.get("topic", "")).strip()
+    if not topic:
+        raise ValueError("Batch job is missing a non-empty 'topic'")
+
+    return argparse.Namespace(
+        topic=topic,
+        mode=job.get("mode", base.mode),
+        lang=job.get("lang", base.lang),
+        voice=job.get("voice", base.voice),
+        voice_mode=job.get("voice_mode", base.voice_mode),
+        list_voices=False,
+        pick_voice=False,
+        speed=float(job.get("speed", base.speed)),
+        speed_scope=job.get("speed_scope", base.speed_scope),
+        voice_db=float(job.get("voice_db", base.voice_db)),
+        no_normalize=bool(job.get("no_normalize", base.no_normalize)),
+        bgm=job.get("bgm", base.bgm),
+        bgm_db=float(job.get("bgm_db", base.bgm_db)),
+        no_duck=bool(job.get("no_duck", base.no_duck)),
+        batch=None,
+        stop_on_error=base.stop_on_error,
+    )
+
+
+def _load_batch_jobs(batch_path: Path, defaults: argparse.Namespace) -> list[argparse.Namespace]:
+    suffix = batch_path.suffix.lower()
+    if suffix == ".json":
+        raw = json.loads(batch_path.read_text(encoding="utf-8-sig"))
+        if not isinstance(raw, list) or not raw:
+            raise ValueError("JSON batch file must contain a non-empty list of job objects")
+        return [_build_job_namespace(defaults, item) for item in raw]
+
+    if suffix == ".txt":
+        lines = batch_path.read_text(encoding="utf-8-sig").splitlines()
+        jobs: list[argparse.Namespace] = []
+        for line in lines:
+            stripped = line.strip()
+            if not stripped or stripped.startswith("#"):
+                continue
+            jobs.append(_build_job_namespace(defaults, {"topic": stripped}))
+        if not jobs:
+            raise ValueError("TXT batch file contains no topics")
+        return jobs
+
+    raise ValueError(f"Unsupported batch file format: {batch_path.suffix} (use .json or .txt)")
+
+
+def _run_single_job(args: argparse.Namespace) -> Path:
     speed = clamp_speed(args.speed)
     selected_voice = _pick_voice_interactive(args.lang) if args.pick_voice else args.voice
 
-    sig = inspect.signature(generate_video_plan)
-    if "lang" in sig.parameters:
-        plan = generate_video_plan(args.topic, mode=args.mode, lang=args.lang)
-    else:
-        plan = generate_video_plan(args.topic, mode=args.mode)
+    plan = _generate_plan_with_retry(topic=args.topic, mode=args.mode, lang=args.lang)
 
     slug = _slugify(args.topic)
     work_dir = Path("output") / "work" / slug
@@ -169,8 +229,115 @@ def main() -> None:
                 if mixed_path.exists():
                     mixed_path.unlink(missing_ok=True)
 
-    print(f"Done: {merged_path.resolve()}")
+    resolved = merged_path.resolve()
+    print(f"Done: {resolved}")
+    return resolved
+
+
+def _run_batch(batch_path: Path, defaults: argparse.Namespace) -> int:
+    jobs = _load_batch_jobs(batch_path, defaults)
+    out_dir = Path("output")
+    out_dir.mkdir(parents=True, exist_ok=True)
+
+    results: list[dict[str, Any]] = []
+    failures = 0
+
+    for idx, job_args in enumerate(jobs, start=1):
+        print(f"\n=== Batch [{idx}/{len(jobs)}]: {job_args.topic} ({job_args.mode}, {job_args.lang}) ===")
+        try:
+            output_file = _run_single_job(job_args)
+            results.append(
+                {
+                    "index": idx,
+                    "topic": job_args.topic,
+                    "mode": job_args.mode,
+                    "lang": job_args.lang,
+                    "voice": job_args.voice,
+                    "status": "ok",
+                    "output_path": str(output_file),
+                    "error": None,
+                }
+            )
+        except Exception as exc:
+            failures += 1
+            print(f"[error] Batch job failed ({job_args.topic}): {exc}", file=sys.stderr)
+            results.append(
+                {
+                    "index": idx,
+                    "topic": job_args.topic,
+                    "mode": job_args.mode,
+                    "lang": job_args.lang,
+                    "voice": job_args.voice,
+                    "status": "error",
+                    "output_path": None,
+                    "error": str(exc),
+                }
+            )
+            if defaults.stop_on_error:
+                break
+
+    stamp = datetime.now().strftime("%Y%m%d_%H%M%S")
+    report_path = out_dir / f"batch_report_{stamp}.json"
+    report = {
+        "batch_file": str(batch_path.resolve()),
+        "total": len(jobs),
+        "succeeded": len(jobs) - failures,
+        "failed": failures,
+        "results": results,
+    }
+    report_path.write_text(json.dumps(report, indent=2, ensure_ascii=False), encoding="utf-8")
+    print(f"\nBatch report written: {report_path.resolve()}")
+    return 1 if failures else 0
+
+
+def main() -> int:
+    load_dotenv()
+
+    parser = argparse.ArgumentParser(description="Multi-language Reels/Shorts & video generator")
+    parser.add_argument("topic", nargs="?", default=None, help="Video topic")
+    parser.add_argument("--mode", choices=["short", "long"], default="short")
+    parser.add_argument("--lang", default="en", help="Language code: en, te, hi, ta, kn")
+    parser.add_argument("--voice", default="auto", help="Voice key (e.g. te3) or Edge voice name")
+    parser.add_argument("--voice-mode", choices=["fixed", "rotate", "random"], default="fixed")
+    parser.add_argument("--list-voices", action="store_true", help="Print available voices and exit")
+    parser.add_argument("--pick-voice", action="store_true", help="Interactively pick a voice")
+
+    # Full audio / speed / mix controls
+    parser.add_argument("--speed", type=float, default=1.0, help="Speed multiplier (0.5 to 3.0)")
+    parser.add_argument("--speed-scope", choices=["video", "voice"], default="video")
+    parser.add_argument("--voice-db", type=float, default=0.0, help="Narration gain in dB")
+    parser.add_argument("--no-normalize", action="store_true", help="Disable loudnorm")
+    parser.add_argument("--bgm", default="", help="Optional background music file path")
+    parser.add_argument("--bgm-db", type=float, default=-20.0, help="Background music volume in dB")
+    parser.add_argument("--no-duck", action="store_true", help="Disable sidechain ducking under voice")
+
+    # Batch controls
+    parser.add_argument("--batch", default=None, help="Path to .json or .txt batch file")
+    parser.add_argument(
+        "--stop-on-error",
+        action="store_true",
+        help="Stop batch execution after the first failed job",
+    )
+
+    args = parser.parse_args()
+
+    if args.list_voices:
+        _list_voices(args.lang)
+        return 0
+
+    if args.batch:
+        batch_path = Path(args.batch)
+        if not batch_path.exists() or not batch_path.is_file():
+            print(f"[error] Batch file not found: {batch_path}", file=sys.stderr)
+            return 2
+        return _run_batch(batch_path, args)
+
+    if not args.topic:
+        args.topic = "Test topic"
+
+    _run_single_job(args)
+    return 0
 
 
 if __name__ == "__main__":
-    main()
+    raise SystemExit(main())
